@@ -29,6 +29,9 @@ func request(t *testing.T, h http.Handler, method, path string, body any, status
 		payload = bytes.NewReader(data)
 	}
 	req := httptest.NewRequest(method, path, payload)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != status {

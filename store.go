@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/url"
 	"os"
@@ -39,9 +40,11 @@ type Step struct {
 
 type Recipe struct {
 	ID          string       `json:"id"`
+	CreatedAt   time.Time    `json:"createdAt,omitzero"`
+	UpdatedAt   time.Time    `json:"updatedAt,omitzero"`
 	Title       string       `json:"title"`
 	Description string       `json:"description"`
-	Tags        []string     `json:"tags"`
+	Tags        []string     `json:"tags,omitzero"`
 	Minutes     *int         `json:"minutes"`
 	Cover       *Media       `json:"cover"`
 	Ingredients []Ingredient `json:"ingredients"`
@@ -72,49 +75,17 @@ func openStore(ctx context.Context, dir string) (*store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.ExecContext(ctx, `
-PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS recipes (
-	id TEXT PRIMARY KEY,
-	document TEXT NOT NULL,
-	search_text TEXT NOT NULL,
-	updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS recipe_tags (
-	recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
-	tag_key TEXT NOT NULL,
-	label TEXT NOT NULL,
-	PRIMARY KEY(recipe_id, tag_key)
-);
-CREATE INDEX IF NOT EXISTS recipe_tags_key ON recipe_tags(tag_key);
-CREATE TABLE IF NOT EXISTS media (
-	id TEXT PRIMARY KEY,
-	kind TEXT NOT NULL,
-	name TEXT NOT NULL,
-	filename TEXT NOT NULL UNIQUE,
-	content_type TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS recipe_media (
-	recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
-	media_id TEXT NOT NULL REFERENCES media(id),
-	PRIMARY KEY(recipe_id, media_id)
-);
-CREATE INDEX IF NOT EXISTS recipe_media_media ON recipe_media(media_id);
-CREATE TABLE IF NOT EXISTS detached_media (
-	media_id TEXT PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS pending_file_deletes (name TEXT PRIMARY KEY);
-CREATE TRIGGER IF NOT EXISTS queue_detached_media AFTER DELETE ON recipe_media BEGIN
-	INSERT OR IGNORE INTO detached_media(media_id) VALUES (old.media_id);
-END;
-CREATE TRIGGER IF NOT EXISTS queue_file_delete AFTER DELETE ON media BEGIN
-	INSERT OR IGNORE INTO pending_file_deletes(name) VALUES (old.filename);
-END;`)
+	err = initializeSchema(ctx, db)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	s := &store{db: db, uploads: uploads}
+	// This statement also queues the filenames atomically through queue_file_delete.
+	if _, err := db.ExecContext(ctx, "DELETE FROM media WHERE "+unreferencedMediaSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("clean unreferenced uploads on startup: %w", err)
+	}
 	s.cleanDeletedFiles()
 	return s, nil
 }
@@ -186,25 +157,107 @@ func (r *Recipe) normalize() error {
 	return nil
 }
 
-func (s *store) list(ctx context.Context, query, tag string) ([]Recipe, error) {
-	query = strings.ToLower(strings.TrimSpace(query))
-	tag = strings.ToLower(strings.TrimSpace(tag))
-	rows, err := s.db.QueryContext(ctx, `SELECT document FROM recipes r
-WHERE instr(search_text, ?) > 0 AND (? = '' OR EXISTS (
-	SELECT 1 FROM recipe_tags t WHERE t.recipe_id = r.id AND t.tag_key = ?))
-ORDER BY updated_at DESC, id`, query, tag, tag)
+const recipeTagsSQL = `(
+	SELECT json_group_array(t.label ORDER BY rt.position)
+	FROM recipe_tags rt JOIN tags t ON t.id=rt.tag_id WHERE rt.recipe_id=r.id
+)`
+
+const selectRecipesSQL = `SELECT r.id, r.title, r.description, r.minutes, r.created_at, r.updated_at, ` +
+	recipeCoverSQL + ", " + recipeTagsSQL + ", " + recipeIngredientsSQL + ", " + recipeStepsSQL + " FROM recipes r"
+
+func scanRecipe(row interface{ Scan(...any) error }) (Recipe, error) {
+	var recipe Recipe
+	var cover, tags, ingredients, steps []byte
+	var createdAt, updatedAt int64
+	if err := row.Scan(&recipe.ID, &recipe.Title, &recipe.Description, &recipe.Minutes, &createdAt, &updatedAt,
+		&cover, &tags, &ingredients, &steps); err != nil {
+		return recipe, err
+	}
+	if cover != nil {
+		if err := json.Unmarshal(cover, &recipe.Cover); err != nil {
+			return recipe, err
+		}
+	}
+	recipe.CreatedAt = time.Unix(0, createdAt).UTC()
+	recipe.UpdatedAt = time.Unix(0, updatedAt).UTC()
+	if err := json.Unmarshal(tags, &recipe.Tags); err != nil {
+		return recipe, err
+	}
+	if err := json.Unmarshal(ingredients, &recipe.Ingredients); err != nil {
+		return recipe, err
+	}
+	err := json.Unmarshal(steps, &recipe.Steps)
+	return recipe, err
+}
+
+type recipeListQuery struct {
+	search, tag       string
+	column, direction string
+}
+
+func newRecipeListQuery(query, tag, sort, order string) (recipeListQuery, error) {
+	q := recipeListQuery{search: strings.ToLower(strings.TrimSpace(query)), tag: strings.ToLower(strings.TrimSpace(tag))}
+	switch sort {
+	case "", "updatedAt":
+		q.column = "r.updated_at"
+	case "createdAt":
+		q.column = "r.created_at"
+	case "name":
+		q.column = "r.name_key"
+	case "minutes":
+		q.column = "r.minutes"
+	case "ingredientCount":
+		q.column = "r.ingredient_count"
+	default:
+		return q, inputError("Unknown recipe sort field.")
+	}
+	switch order {
+	case "", "desc":
+		q.direction = " DESC"
+	case "asc":
+		q.direction = " ASC"
+	default:
+		return q, inputError("Unknown recipe sort direction.")
+	}
+	return q, nil
+}
+
+func (q recipeListQuery) filters() (string, []any) {
+	where := " WHERE 1"
+	var args []any
+	if q.search != "" {
+		where += ` AND (instr(r.search_text, ?) > 0 OR EXISTS (
+			SELECT 1 FROM recipe_tags rt JOIN tags t ON t.id=rt.tag_id
+			WHERE rt.recipe_id=r.id AND instr(t.tag_key, ?) > 0))`
+		args = append(args, q.search, q.search)
+	}
+	if q.tag != "" {
+		where += ` AND r.id IN (
+			SELECT rt.recipe_id FROM tags t JOIN recipe_tags rt ON rt.tag_id=t.id WHERE t.tag_key=?)`
+		args = append(args, q.tag)
+	}
+	return where, args
+}
+
+func (q recipeListQuery) orderBy(key, id string) string {
+	return " ORDER BY " + key + q.direction + " NULLS LAST, " + id + q.direction
+}
+
+func (s *store) list(ctx context.Context, query, tag, sort, order string) ([]Recipe, error) {
+	q, err := newRecipeListQuery(query, tag, sort, order)
+	if err != nil {
+		return nil, err
+	}
+	where, args := q.filters()
+	rows, err := s.db.QueryContext(ctx, selectRecipesSQL+where+q.orderBy(q.column, "r.id"), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []Recipe{}
 	for rows.Next() {
-		var document []byte
-		var r Recipe
-		if err := rows.Scan(&document); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(document, &r); err != nil {
+		r, err := scanRecipe(rows)
+		if err != nil {
 			return nil, err
 		}
 		items = append(items, r)
@@ -213,17 +266,11 @@ ORDER BY updated_at DESC, id`, query, tag, tag)
 }
 
 func (s *store) recipe(ctx context.Context, id string) (Recipe, error) {
-	var doc []byte
-	var r Recipe
-	if err := s.db.QueryRowContext(ctx, "SELECT document FROM recipes WHERE id=?", id).Scan(&doc); err != nil {
-		return r, err
-	}
-	err := json.Unmarshal(doc, &r)
-	return r, err
+	return scanRecipe(s.db.QueryRowContext(ctx, selectRecipesSQL+" WHERE r.id=?", id))
 }
 
 func (s *store) tags(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT min(label) FROM recipe_tags GROUP BY tag_key ORDER BY tag_key")
+	rows, err := s.db.QueryContext(ctx, "SELECT label FROM tags ORDER BY tag_key")
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +284,30 @@ func (s *store) tags(ctx context.Context) ([]string, error) {
 		tags = append(tags, t)
 	}
 	return tags, rows.Err()
+}
+
+type tagCount struct {
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+func (s *store) tagCounts(ctx context.Context) ([]tagCount, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT t.label,
+		(SELECT count(*) FROM recipe_tags rt WHERE rt.tag_id=t.id)
+		FROM tags t ORDER BY t.tag_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []tagCount{}
+	for rows.Next() {
+		var item tagCount
+		if err := rows.Scan(&item.Label, &item.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 func canonicalMedia(ctx context.Context, tx *sql.Tx, refs map[string]Media, src *Media, cover bool) error {
@@ -271,11 +342,21 @@ func (s *store) save(ctx context.Context, recipe *Recipe, create bool) error {
 		return err
 	}
 	defer tx.Rollback()
+	now := time.Now().UnixNano()
+	if err := writeRecipe(ctx, tx, recipe, create, now, now); err != nil {
+		return err
+	}
+	return s.finishMutation(ctx, tx)
+}
+
+func writeRecipe(ctx context.Context, tx *sql.Tx, recipe *Recipe, create bool, createdAt, updatedAt int64) error {
 	refs := map[string]Media{}
+	var coverID *string
 	if recipe.Cover != nil {
 		if err := canonicalMedia(ctx, tx, refs, recipe.Cover, true); err != nil {
 			return err
 		}
+		coverID = &recipe.Cover.ID
 	}
 	for i := range recipe.Steps {
 		for j := range recipe.Steps[i].Media {
@@ -284,49 +365,67 @@ func (s *store) save(ctx context.Context, recipe *Recipe, create bool) error {
 			}
 		}
 	}
-	data, err := json.Marshal(recipe)
-	if err != nil {
-		return err
-	}
 	fields := []string{recipe.Title, recipe.Description}
-	fields = append(fields, recipe.Tags...)
 	for _, ing := range recipe.Ingredients {
 		fields = append(fields, ing.Name)
 	}
 	search := strings.ToLower(strings.Join(fields, "\n"))
+	nameKey := strings.ToLower(recipe.Title)
+	var err error
 	if create {
-		_, err = tx.ExecContext(ctx, "INSERT INTO recipes(id,document,search_text,updated_at) VALUES(?,?,?,?)", recipe.ID, string(data), search, time.Now().UnixNano())
+		_, err = tx.ExecContext(ctx, `INSERT INTO recipes(id, title, description, minutes, cover_media_id, search_text, name_key, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?)`, recipe.ID, recipe.Title, recipe.Description, recipe.Minutes, coverID, search, nameKey, createdAt, updatedAt)
 	} else {
-		var res sql.Result
-		res, err = tx.ExecContext(ctx, "UPDATE recipes SET document=?,search_text=?,updated_at=? WHERE id=?", string(data), search, time.Now().UnixNano(), recipe.ID)
-		if err == nil {
-			if n, e := res.RowsAffected(); e != nil {
-				return e
-			} else if n == 0 {
-				return sql.ErrNoRows
-			}
-		}
+		err = tx.QueryRowContext(ctx, `UPDATE recipes SET title=?, description=?, minutes=?, cover_media_id=?, search_text=?, name_key=?,
+updated_at=max(updated_at, ?) WHERE id=? RETURNING created_at, updated_at`, recipe.Title, recipe.Description, recipe.Minutes,
+			coverID, search, nameKey, updatedAt, recipe.ID).Scan(&createdAt, &updatedAt)
 	}
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM recipe_tags WHERE recipe_id=?", recipe.ID); err != nil {
+	recipe.CreatedAt = time.Unix(0, createdAt).UTC()
+	recipe.UpdatedAt = time.Unix(0, updatedAt).UTC()
+	if err := writeRecipeTags(ctx, tx, recipe); err != nil {
 		return err
 	}
-	for _, tag := range recipe.Tags {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO recipe_tags(recipe_id,tag_key,label) VALUES(?,?,?)", recipe.ID, strings.ToLower(tag), tag); err != nil {
+	if err := writeRecipeIngredients(ctx, tx, recipe); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE recipes SET ingredient_count=(
+		SELECT count(DISTINCT ingredient_id) FROM recipe_ingredients WHERE recipe_id=?1
+	) WHERE id=?1`, recipe.ID); err != nil {
+		return err
+	}
+	return writeRecipeSteps(ctx, tx, recipe)
+}
+
+func writeRecipeTags(ctx context.Context, tx *sql.Tx, recipe *Recipe) error {
+	tagIDs := make([]int64, len(recipe.Tags))
+	for position, label := range recipe.Tags {
+		key := strings.ToLower(label)
+		var id int64
+		err := tx.QueryRowContext(ctx, "SELECT id,label FROM tags WHERE tag_key=?", key).Scan(&id, &recipe.Tags[position])
+		if errors.Is(err, sql.ErrNoRows) {
+			err = tx.QueryRowContext(ctx, "INSERT INTO tags(tag_key,label) VALUES(?,?) RETURNING id", key, label).Scan(&id)
+		}
+		if err != nil {
+			return err
+		}
+		tagIDs[position] = id
+		_, err = tx.ExecContext(ctx, `INSERT INTO recipe_tags(recipe_id,tag_id,position) VALUES(?,?,?)
+ON CONFLICT(recipe_id,tag_id) DO UPDATE SET position=excluded.position`, recipe.ID, id, position)
+		if err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM recipe_media WHERE recipe_id=?", recipe.ID); err != nil {
+	// Only unlink removed tags so retained tags keep their identity when reordered.
+	keep, err := json.Marshal(tagIDs)
+	if err != nil {
 		return err
 	}
-	for id := range refs {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO recipe_media(recipe_id,media_id) VALUES(?,?)", recipe.ID, id); err != nil {
-			return err
-		}
-	}
-	return s.finishMutation(ctx, tx)
+	_, err = tx.ExecContext(ctx, `DELETE FROM recipe_tags WHERE recipe_id=?
+AND tag_id NOT IN (SELECT value FROM json_each(?))`, recipe.ID, string(keep))
+	return err
 }
 
 func (s *store) remove(ctx context.Context, id string) error {
@@ -351,9 +450,7 @@ func (s *store) remove(ctx context.Context, id string) error {
 
 func (s *store) finishMutation(ctx context.Context, tx *sql.Tx) error {
 	// Replacing a recipe can detach and reattach the same file within one transaction.
-	_, err := tx.ExecContext(ctx, `DELETE FROM media WHERE id IN (SELECT media_id FROM detached_media)
-AND NOT EXISTS (SELECT 1 FROM recipe_media WHERE media_id=media.id);
-DELETE FROM detached_media;`)
+	_, err := tx.ExecContext(ctx, deleteDetachedMediaSQL)
 	if err != nil {
 		return err
 	}
@@ -385,6 +482,10 @@ func (s *store) cleanDeletedFiles() {
 	}
 	rows.Close()
 	for _, name := range names {
+		if name == "." || !filepath.IsLocal(name) || filepath.Base(name) != name {
+			log.Printf("Invalid upload filename in deletion queue: %q", name)
+			continue
+		}
 		if err := os.Remove(filepath.Join(s.uploads, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Print(err)
 			continue

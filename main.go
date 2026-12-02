@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -38,6 +39,13 @@ func newHandler(store *store, webDir string) http.Handler {
 	mux.HandleFunc("PUT /api/recipes/{id}", a.save)
 	mux.HandleFunc("DELETE /api/recipes/{id}", a.remove)
 	mux.HandleFunc("GET /api/tags", a.tags)
+	protect := http.NewCrossOriginProtection()
+	mux.HandleFunc("GET /api/archives/export", a.exportArchive)
+	mux.HandleFunc("GET /api/recipes/{id}/export", a.exportArchive)
+	mux.Handle("POST /api/archives/import", protect.Handler(http.HandlerFunc(a.importArchive)))
+	mux.HandleFunc("GET /api/ai/settings", a.getAISettings)
+	mux.Handle("PUT /api/ai/settings", protect.Handler(http.HandlerFunc(a.putAISettings)))
+	mux.Handle("POST /api/ai/assist", protect.Handler(http.HandlerFunc(a.assist)))
 	mux.HandleFunc("POST /api/media", a.upload)
 	mux.HandleFunc("GET /api/media/{id}", a.serveMedia)
 	mux.HandleFunc("DELETE /api/media/{id}", a.discardMedia)
@@ -103,7 +111,29 @@ func fail(w http.ResponseWriter, err error) {
 }
 
 func (a *api) list(w http.ResponseWriter, r *http.Request) {
-	items, err := a.store.list(r.Context(), r.URL.Query().Get("q"), r.URL.Query().Get("tag"))
+	params := r.URL.Query()
+	limit, err := summaryPageLimit(params)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	query, tag := params.Get("q"), params.Get("tag")
+	sort, order := params.Get("sort"), params.Get("order")
+	var items any
+	switch params.Get("view") {
+	case "":
+		items, err = a.store.list(r.Context(), query, tag, sort, order)
+	case "summary":
+		var page recipeSummaryPage
+		page, err = a.store.listSummaries(r.Context(), query, tag, sort, order, limit, params.Get("cursor"))
+		if limit == 0 {
+			items = page.Items
+		} else {
+			items = page
+		}
+	default:
+		err = inputError("Unknown recipe list view.")
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -121,7 +151,16 @@ func (a *api) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) tags(w http.ResponseWriter, r *http.Request) {
-	items, err := a.store.tags(r.Context())
+	var items any
+	var err error
+	switch r.URL.Query().Get("view") {
+	case "":
+		items, err = a.store.tags(r.Context())
+	case "counts":
+		items, err = a.store.tagCounts(r.Context())
+	default:
+		err = inputError("Unknown tag list view.")
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -182,21 +221,27 @@ func env(key, fallback string) string {
 func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	store, err := openStore(ctx, env("DATA_DIR", "data"))
-	if err != nil {
-		return err
-	}
-	defer store.db.Close()
 	webDir := os.Getenv("WEB_DIR")
 	if webDir != "" {
 		if _, err := fs.Stat(os.DirFS(webDir), "index.html"); err != nil {
 			return err
 		}
 	}
-	server := &http.Server{Addr: env("LISTEN_ADDR", ":8080"), Handler: newHandler(store, webDir), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ReadTimeout: 30 * time.Minute}
+	// Claim the address before startup cleanup so a failed second launch cannot discard pending uploads.
+	listener, err := net.Listen("tcp", env("LISTEN_ADDR", ":8080"))
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	store, err := openStore(ctx, env("DATA_DIR", "data"))
+	if err != nil {
+		return err
+	}
+	defer store.db.Close()
+	server := &http.Server{Handler: newHandler(store, webDir), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ReadTimeout: 30 * time.Minute}
 	done := make(chan error, 1)
-	go func() { done <- server.ListenAndServe() }()
-	log.Printf("Listening on %s", server.Addr)
+	go func() { done <- server.Serve(listener) }()
+	log.Printf("Listening on %s", listener.Addr())
 	select {
 	case err := <-done:
 		return err

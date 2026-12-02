@@ -247,7 +247,8 @@ func (a *api) discardMedia(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	id := r.PathValue("id")
 	var linked bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM recipe_media WHERE media_id=?)", id).Scan(&linked); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM recipes WHERE cover_media_id=?1)
+		OR EXISTS (SELECT 1 FROM step_media WHERE media_id=?1)`, id).Scan(&linked); err != nil {
 		fail(w, err)
 		return
 	}
